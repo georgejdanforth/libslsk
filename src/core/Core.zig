@@ -31,7 +31,6 @@ const wire = proto.wire;
 
 const connections_module = @import("connections.zig");
 const Conn = connections_module.Conn;
-const Queue = @import("queue.zig").Queue;
 const timers_module = @import("timers.zig");
 const Timers = timers_module.Timers;
 const TimerId = timers_module.Id;
@@ -42,10 +41,13 @@ options: Options,
 now_ms: u64,
 connections: connections_module.Table,
 timers: Timers,
-actions: Queue(QueuedAction),
-/// The bytes that queued actions refer to. The core clears it at the start of an input call
-/// when the host pulled all actions.
+actions: std.Deque(QueuedAction),
+/// The bytes that queued actions refer to, in queue order. At the start of an input call,
+/// the core removes the bytes of the actions that the host pulled.
 outbox: std.ArrayList(u8),
+/// The end of the bytes of the actions that the host pulled. The queued actions refer only
+/// to bytes at or after this offset.
+outbox_head: u32,
 
 const Core = @This();
 
@@ -102,6 +104,29 @@ const QueuedAction = union(enum) {
     open_conn: struct { conn: Conn, address: QueuedAddress },
     send: struct { conn: Conn, bytes: Span },
     close: Action.Close,
+
+    fn span(queued: QueuedAction) ?Span {
+        return switch (queued) {
+            .open_conn => |open_conn| switch (open_conn.address) {
+                .host => |host| host.name,
+                .ip4 => null,
+            },
+            .send => |send_action| send_action.bytes,
+            .close => null,
+        };
+    }
+
+    /// Returns the outbox bytes of the action, or null if it has none.
+    fn spanPtr(queued: *QueuedAction) ?*Span {
+        return switch (queued.*) {
+            .open_conn => |*open_conn| switch (open_conn.address) {
+                .host => |*host| &host.name,
+                .ip4 => null,
+            },
+            .send => |*send_action| &send_action.bytes,
+            .close => null,
+        };
+    }
 };
 
 const QueuedAddress = union(enum) {
@@ -134,6 +159,7 @@ pub fn init(gpa: Allocator, options: Options) Allocator.Error!Core {
         .timers = timers,
         .actions = .empty,
         .outbox = .empty,
+        .outbox_head = 0,
     };
 }
 
@@ -216,7 +242,11 @@ pub fn nextDeadline(core: *const Core) ?u64 {
 
 /// Returns the next action, or null if there is none.
 pub fn nextAction(core: *Core) ?Action {
-    const queued = core.actions.pop() orelse return null;
+    const queued = core.actions.popFront() orelse return null;
+    if (queued.span()) |span| {
+        assert(span.offset >= core.outbox_head);
+        core.outbox_head = span.offset + span.size;
+    }
     return switch (queued) {
         .open_conn => |open_conn| .{ .open_conn = .{
             .conn = open_conn.conn,
@@ -259,7 +289,7 @@ pub fn openConnection(
         } },
         .ip4 => |ip4| .{ .ip4 = ip4 },
     };
-    try core.actions.reserve(core.gpa, 1);
+    try core.actions.ensureUnusedCapacity(core.gpa, 1);
 
     const conn = core.connections.acquire(.{
         .state = .connecting,
@@ -268,7 +298,7 @@ pub fn openConnection(
     }) orelse return error.ConnectionLimit;
     errdefer comptime unreachable;
 
-    core.actions.pushAssumeCapacity(.{ .open_conn = .{
+    core.actions.pushBackAssumeCapacity(.{ .open_conn = .{
         .conn = conn,
         .address = queued_address,
     } });
@@ -287,7 +317,7 @@ pub fn send(core: *Core, conn: Conn, message: anytype) Allocator.Error!void {
 
     try message.encode(wire.Writer.init(core.gpa, &core.outbox));
     const bytes = spanFrom(outbox_size, core.outbox.items.len);
-    try core.actions.push(core.gpa, .{ .send = .{ .conn = conn, .bytes = bytes } });
+    try core.actions.pushBack(core.gpa, .{ .send = .{ .conn = conn, .bytes = bytes } });
 }
 
 /// Queues a `close` action. The handle stays valid until the host calls `connClosed` or
@@ -296,7 +326,7 @@ pub fn close(core: *Core, conn: Conn) Allocator.Error!void {
     const connection = core.connections.get(conn).?;
     assert(connection.state != .closing);
 
-    try core.actions.push(core.gpa, .{ .close = .{ .conn = conn } });
+    try core.actions.pushBack(core.gpa, .{ .close = .{ .conn = conn } });
     core.timers.cancel(.connect(conn));
     connection.state = .closing;
 }
@@ -304,8 +334,38 @@ pub fn close(core: *Core, conn: Conn) Allocator.Error!void {
 fn beginInput(core: *Core, now_ms: u64) InputError!void {
     if (now_ms < core.now_ms) return error.TimeBackwards;
     core.now_ms = now_ms;
-    // The host pulled all actions, so no action refers to the outbox now.
-    if (core.actions.count() == 0) core.outbox.clearRetainingCapacity();
+    core.outboxCompact();
+}
+
+/// Removes the bytes of the actions that the host pulled. The host can leave actions in the
+/// queue, so without this the outbox can grow with no limit.
+fn outboxCompact(core: *Core) void {
+    assert(core.outbox_head <= core.outbox.items.len);
+    if (core.actions.len == 0) {
+        core.outbox.clearRetainingCapacity();
+        core.outbox_head = 0;
+        return;
+    }
+
+    // Move the bytes only when the removed part is at least as large as the moved part, so
+    // that the cost of a move is proportional to the bytes that it removes.
+    const head = core.outbox_head;
+    const size_live = core.outbox.items.len - head;
+    if (head == 0) return;
+    if (head < size_live) return;
+
+    std.mem.copyForwards(u8, core.outbox.items[0..size_live], core.outbox.items[head..]);
+    core.outbox.shrinkRetainingCapacity(size_live);
+    core.outbox_head = 0;
+
+    var iterator = core.actions.iterator();
+    while (iterator.nextPtr()) |queued| {
+        if (queued.spanPtr()) |span| {
+            assert(span.offset >= head);
+            span.offset -= head;
+            assert(span.offset + span.size <= core.outbox.items.len);
+        }
+    }
 }
 
 fn release(core: *Core, conn: Conn) void {
@@ -442,7 +502,7 @@ test "actions come out in the order that the core queued them" {
     try testing.expectEqual(null, host.core.nextAction());
 }
 
-test "the outbox is cleared only after the host pulls all actions" {
+test "the bytes of a queued action stay valid until the next input call" {
     var host: TestHost = undefined;
     try host.init(testing.allocator, TestHost.options_default);
     defer host.deinit();
@@ -452,17 +512,44 @@ test "the outbox is cleared only after the host pulls all actions" {
     const ping: proto.server.ToServer = .server_ping;
     try host.core.send(conn, ping);
     try host.core.send(conn, ping);
-    try testing.expect(host.core.outbox.items.len > 0);
 
-    // One action is still in the queue, so an input must keep the bytes.
+    // Both slices stay valid while the host pulls, because `nextAction` is not an input.
     const first = host.core.nextAction().?;
-    try host.core.connData(conn, &.{}, host.now_ms);
     const second = host.core.nextAction().?;
     try testing.expectEqualSlices(u8, first.send.bytes, second.send.bytes);
-    try testing.expectEqual(2 * first.send.bytes.len, host.core.outbox.items.len);
+    try testing.expect(first.send.bytes.ptr != second.send.bytes.ptr);
 
     try host.core.connData(conn, &.{}, host.now_ms);
     try testing.expectEqual(0, host.core.outbox.items.len);
+}
+
+test "the outbox stays small when the host leaves actions in the queue" {
+    var host: TestHost = undefined;
+    try host.init(testing.allocator, TestHost.options_default);
+    defer host.deinit();
+
+    const conn = try host.core.openConnection(peer_address, .code_u32);
+    try host.opened(conn);
+    const ping: proto.server.ToServer = .server_ping;
+    try host.core.send(conn, ping);
+    const frame_size = host.core.outbox.items.len;
+
+    // Each round queues one action and pulls one, so one action always stays in the queue.
+    for (0..1000) |_| {
+        try host.core.send(conn, ping);
+        const action = host.core.nextAction().?;
+        try testing.expectEqual(frame_size, action.send.bytes.len);
+        try host.core.connData(conn, &.{}, host.now_ms);
+        try testing.expectEqual(1, host.core.actions.len);
+        try testing.expect(host.core.outbox.items.len <= 2 * frame_size);
+    }
+
+    // The bytes of the action in the queue survive each move.
+    const last = host.core.nextAction().?;
+    var ping_bytes: std.ArrayList(u8) = .empty;
+    defer ping_bytes.deinit(testing.allocator);
+    try ping.encode(.init(testing.allocator, &ping_bytes));
+    try testing.expectEqualSlices(u8, ping_bytes.items, last.send.bytes);
 }
 
 test "a connection that does not open in time is closed" {

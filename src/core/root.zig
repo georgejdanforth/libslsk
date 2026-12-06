@@ -14,6 +14,5 @@ test {
     _ = Core;
     _ = TestHost;
     _ = @import("connections.zig");
-    _ = @import("queue.zig");
     _ = @import("timers.zig");
 }
